@@ -165,6 +165,10 @@ object YouTubeBridge {
             play()
             return
         }
+        if (_currentVideoId.value == videoId && _isLoading.value) {
+            // Avoid reloading the WebView HTML while the same video is still initializing
+            return
+        }
         _currentVideoId.value = videoId
         lastObservedTime = -1f
         _isLoading.value = true
@@ -441,7 +445,7 @@ object YouTubeBridge {
                       if (window.AndroidBridge.postPlaybackState) {
                         if (isPlaying) {
                           window.AndroidBridge.postPlaybackState(true);
-                        } else if (st === 2 || (v && v.paused && st !== 3 && st !== 1)) {
+                        } else if (st === 2 || st === 0) {
                           window.AndroidBridge.postPlaybackState(false);
                         }
                       }

@@ -23,6 +23,7 @@ import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.media.session.MediaButtonReceiver
 import androidx.media3.common.AudioAttributes as ExoAudioAttributes
 import androidx.media3.common.C
@@ -229,7 +230,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
     /** Secondary ExoPlayer used during crossfade transitions. */
     private var crossfadePlayer: ExoPlayer? = null
     private var crossfadeJob: Job? = null
-    private var autoCrossfadeTriggerTrackId: Int? = null
+    private var autoCrossfadeTriggerTrackKey: String? = null
     private val synth = ProceduralSynth()
     private var visualizer: Visualizer? = null
     private var equalizer: Equalizer? = null
@@ -238,6 +239,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
     private var mediaSession: MediaSessionCompat? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var hasAudioFocus = false
+    private var focusRequested = false
     /** User pressed play — keep trying to play across focus blips / activity restarts. */
     private var userWantsPlaying = false
     /** True when we paused only because of a transient focus loss (e.g. phone call). */
@@ -265,6 +267,16 @@ class PlayerEngine private constructor(private val appContext: Context) {
     private var lastNotificationAt = 0L
     /** Suppress session-change callbacks while a restore is in flight. */
     private var restoringSession = false
+
+    private fun trackKey(track: AudioTrackEntity): String =
+        track.uri.ifBlank { track.id.toString() }
+
+    /**
+     * True while actively playing or between tracks/buffering with user intent to play,
+     * so [PlaybackService] keeps foreground status and [WakeLock] stays held seamlessly.
+     */
+    fun isActivelyPlayingOrTransitioning(): Boolean =
+        _isPlaying.value || (userWantsPlaying && !pausedByTransientFocusLoss && _currentTrack.value != null)
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -319,8 +331,12 @@ class PlayerEngine private constructor(private val appContext: Context) {
             val current = _currentTrack.value
             if (current != null && (current.isYouTubeTrack() || current.uri == AudioRepository.SYNTH_URI)) return
             val player = exoPlayer ?: return
-            val trackId = mediaItem?.mediaId?.toIntOrNull() ?: return
-            val track = _activeQueue.value.find { it.id == trackId } ?: return
+            val mediaId = mediaItem?.mediaId
+            val mediaUri = mediaItem?.localConfiguration?.uri?.toString()
+            val track = _activeQueue.value.firstOrNull { candidate ->
+                (!mediaId.isNullOrBlank() && (candidate.uri == mediaId || candidate.id.toString() == mediaId)) ||
+                    (!mediaUri.isNullOrBlank() && candidate.uri == mediaUri)
+            } ?: return
             val pos = player.currentPosition.coerceAtLeast(0L)
             val dur = player.duration
             val validDur = if (dur > 0 && dur != C.TIME_UNSET) dur else track.durationMs
@@ -330,8 +346,9 @@ class PlayerEngine private constructor(private val appContext: Context) {
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
                 // Gapless auto-transition
                 _currentTrack.value = track
+                autoCrossfadeTriggerTrackKey = null
                 if (_isShuffleEnabled.value) {
-                    shuffleIndex = shuffledQueue.indexOfFirst { it.id == track.id }
+                    shuffleIndex = shuffledQueue.indexOfFirst { it.isSameTrack(track) }
                 }
                 publishPosition(position = pos, duration = validDur, isPlaying = player.isPlaying)
                 updateSessionMetadata(track)
@@ -393,6 +410,20 @@ class PlayerEngine private constructor(private val appContext: Context) {
             }
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            val current = _currentTrack.value
+            if (current?.uri == AudioRepository.SYNTH_URI || current?.isYouTubeTrack() == true) return
+            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+                // Respect headphone/Bluetooth disconnect — do not force-resume onto speaker
+                userWantsPlaying = false
+                pausedByTransientFocusLoss = false
+                _isPlaying.value = false
+                releaseWakeLock()
+                updateSessionState()
+                notifySessionChanged()
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val current = _currentTrack.value
             if (current?.uri == AudioRepository.SYNTH_URI || current?.isYouTubeTrack() == true) return
@@ -408,7 +439,10 @@ class PlayerEngine private constructor(private val appContext: Context) {
                 startLocalProgressTracker()
                 startVisualizerLoop()
             } else {
-                releaseWakeLock()
+                // Keep WakeLock during brief buffering/track transitions when user still wants playback
+                if (!userWantsPlaying || pausedByTransientFocusLoss) {
+                    releaseWakeLock()
+                }
                 stopVisualizer()
                 progressJob?.cancel()
                 exoPlayer?.let { player ->
@@ -417,8 +451,8 @@ class PlayerEngine private constructor(private val appContext: Context) {
                     val validDur = if (dur > 0 && dur != C.TIME_UNSET) dur else _playbackDuration.value
                     publishPosition(position = pos, duration = validDur, isPlaying = false)
                 }
-                if (userWantsPlaying && !pausedByTransientFocusLoss && exoPlayer?.playbackState == Player.STATE_IDLE) {
-                    // Recover from unexpected idle
+                if (userWantsPlaying && !pausedByTransientFocusLoss && hasAudioFocus) {
+                    // Always recover from unexpected pause / stall
                     schedulePlaybackReassert()
                 }
             }
@@ -445,6 +479,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
                 }
             } else {
                 userWantsPlaying = false
+                releaseWakeLock()
             }
         }
     }
@@ -496,32 +531,39 @@ class PlayerEngine private constructor(private val appContext: Context) {
         val track = _currentTrack.value ?: return
         val currentlyPlaying = when {
             track.uri == AudioRepository.SYNTH_URI -> _isPlaying.value
-            track.isYouTubeTrack() -> _isPlaying.value
-            else -> exoPlayer?.isPlaying == true
+            track.isYouTubeTrack() -> _isPlaying.value || YouTubeBridge.isLoading.value
+            else -> exoPlayer?.isPlaying == true ||
+                (exoPlayer?.playbackState == Player.STATE_BUFFERING && exoPlayer?.playWhenReady == true)
         }
         if (currentlyPlaying) {
-            _isPlaying.value = true
+            if (!track.isYouTubeTrack() && exoPlayer?.isPlaying == true) {
+                _isPlaying.value = true
+            }
             return
         }
 
         if (!userWantsPlaying || pausedByTransientFocusLoss) return
+
+        if (track.isYouTubeTrack()) {
+            // Do not call requestPlaybackFocus() here — WebView owns Chromium audio focus for YouTube
+            _isPlaying.value = true
+            publishPosition(isPlaying = true)
+            acquireWakeLock()
+            YouTubeBridge.play()
+            ensureServiceRunning()
+            updateSessionState()
+            return
+        }
+
         if (!requestPlaybackFocus()) return
 
         if (track.uri == AudioRepository.SYNTH_URI) {
             synth.start()
             applySynthControls()
             _isPlaying.value = true
+            acquireWakeLock()
             startProgressTracker(isSynth = true)
             startVisualizerLoop()
-            ensureServiceRunning()
-            updateSessionState()
-            return
-        }
-
-        if (track.isYouTubeTrack()) {
-            _isPlaying.value = true
-            publishPosition(isPlaying = true)
-            YouTubeBridge.play()
             ensureServiceRunning()
             updateSessionState()
             return
@@ -533,7 +575,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
                 if (player.mediaItemCount == 0) {
                     val mediaItem = MediaItem.Builder()
                         .setUri(Uri.parse(track.uri))
-                        .setMediaId(track.id.toString())
+                        .setMediaId(trackKey(track))
                         .build()
                     player.setMediaItem(mediaItem)
                 }
@@ -548,6 +590,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             } catch (e: Exception) {
                 Log.w(tag, "reassert play failed", e)
             }
+            acquireWakeLock()
             ensureServiceRunning()
             updateSessionState()
         }
@@ -556,16 +599,33 @@ class PlayerEngine private constructor(private val appContext: Context) {
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                restoreDuckedVolume()
+                // YouTube playback runs inside WebView which requests its own Chromium audio focus;
+                // ignore focus loss caused by WebView taking over from PlayerEngine.
+                val current = _currentTrack.value
+                if (current != null && current.isYouTubeTrack()) {
+                    Log.d(tag, "Ignoring AUDIOFOCUS_LOSS while YouTube WebView manages focus")
+                    return@OnAudioFocusChangeListener
+                }
                 // Another app took audio permanently — stop fighting it
                 userWantsPlaying = false
                 pausedByTransientFocusLoss = false
-                restoreDuckedVolume()
-                if (_isPlaying.value) pauseForFocusLoss(transient = false)
+                if (_isPlaying.value || exoPlayer?.isPlaying == true || exoPlayer?.playWhenReady == true) {
+                    pauseForFocusLoss(transient = false)
+                }
                 abandonPlaybackFocus()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasAudioFocus = false
                 restoreDuckedVolume()
-                if (_isPlaying.value) pauseForFocusLoss(transient = true)
+                val current = _currentTrack.value
+                if (current != null && current.isYouTubeTrack()) {
+                    return@OnAudioFocusChangeListener
+                }
+                if (_isPlaying.value || exoPlayer?.isPlaying == true || userWantsPlaying) {
+                    pauseForFocusLoss(transient = true)
+                }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 if (volumeBeforeDuck == null) {
@@ -576,6 +636,10 @@ class PlayerEngine private constructor(private val appContext: Context) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasAudioFocus = true
                 restoreDuckedVolume()
+                val current = _currentTrack.value
+                if (current != null && current.isYouTubeTrack()) {
+                    return@OnAudioFocusChangeListener
+                }
                 if (userWantsPlaying) {
                     pausedByTransientFocusLoss = false
                     reassertPlaybackIfNeeded()
@@ -591,10 +655,12 @@ class PlayerEngine private constructor(private val appContext: Context) {
         _isPlaying.value = false
         if (track.uri == AudioRepository.SYNTH_URI) {
             synth.pause()
-        } else {
+        } else if (!track.isYouTubeTrack()) {
             exoPlayer?.pause()
         }
+        releaseWakeLock()
         progressJob?.cancel()
+        stopVisualizer()
         exoPlayer?.let { player ->
             val validDur = if (player.duration > 0 && player.duration != C.TIME_UNSET) player.duration else _playbackDuration.value
             publishPosition(position = player.currentPosition.coerceAtLeast(0L), duration = validDur, isPlaying = false)
@@ -787,7 +853,45 @@ class PlayerEngine private constructor(private val appContext: Context) {
             .setCache(cache)
             .setUpstreamDataSourceFactory(defaultDataSourceFactory)
             .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        return androidx.media3.exoplayer.source.DefaultMediaSourceFactory(cacheDataSourceFactory)
+        // Route only remote HTTP/HTTPS streams through SimpleCache so local device/SAF files
+        // are read directly without churning the 100MB disk cache.
+        val smartDataSourceFactory = androidx.media3.datasource.DataSource.Factory {
+            val cachedSource = cacheDataSourceFactory.createDataSource()
+            val directSource = defaultDataSourceFactory.createDataSource()
+            object : androidx.media3.datasource.DataSource {
+                private var active: androidx.media3.datasource.DataSource? = null
+
+                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+                    cachedSource.addTransferListener(transferListener)
+                    directSource.addTransferListener(transferListener)
+                }
+
+                override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                    val scheme = dataSpec.uri.scheme?.lowercase()
+                    val chosen = if (scheme == "http" || scheme == "https") cachedSource else directSource
+                    active = chosen
+                    return chosen.open(dataSpec)
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    return active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+                }
+
+                override fun getUri(): Uri? = active?.uri
+
+                override fun getResponseHeaders(): Map<String, List<String>> =
+                    active?.responseHeaders ?: emptyMap()
+
+                override fun close() {
+                    try {
+                        active?.close()
+                    } finally {
+                        active = null
+                    }
+                }
+            }
+        }
+        return androidx.media3.exoplayer.source.DefaultMediaSourceFactory(smartDataSourceFactory)
     }
 
     private fun createHdRenderersFactory(): androidx.media3.exoplayer.RenderersFactory {
@@ -933,7 +1037,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             }
         } else {
             if (_isShuffleEnabled.value && current != null) {
-                shuffleIndex = shuffledQueue.indexOfFirst { it.id == current.id }
+                shuffleIndex = shuffledQueue.indexOfFirst { it.isSameTrack(current) }
             }
             if (_crossfadeSec.value <= 0f) {
                 prepareNextTrackForGapless()
@@ -978,7 +1082,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             }
         } else {
             if (_isShuffleEnabled.value && current != null) {
-                shuffleIndex = shuffledQueue.indexOfFirst { it.id == current.id }
+                shuffleIndex = shuffledQueue.indexOfFirst { it.isSameTrack(current) }
             }
             if (_crossfadeSec.value <= 0f) {
                 prepareNextTrackForGapless()
@@ -1086,13 +1190,13 @@ class PlayerEngine private constructor(private val appContext: Context) {
 
     fun addToQueue(track: AudioTrackEntity) {
         val oQueue = originalQueue.toMutableList()
-        oQueue.removeAll { it.id == track.id }
+        oQueue.removeAll { it.isSameTrack(track) }
         oQueue.add(track)
         originalQueue = oQueue
 
         if (_isShuffleEnabled.value) {
             val sQueue = shuffledQueue.toMutableList()
-            sQueue.removeAll { it.id == track.id }
+            sQueue.removeAll { it.isSameTrack(track) }
             sQueue.add(track)
             shuffledQueue = sQueue
             _activeQueue.value = shuffledQueue
@@ -1105,12 +1209,16 @@ class PlayerEngine private constructor(private val appContext: Context) {
 
     private fun playYouTubeTrack(track: AudioTrackEntity) {
         stopEngine(keepSession = true)
+        // Release PlayerEngine's ExoPlayer audio focus so WebView manages YouTube focus cleanly
+        abandonPlaybackFocus()
         _currentTrack.value = track
+        autoCrossfadeTriggerTrackKey = null
         publishPosition(position = 0L, duration = track.durationMs, isPlaying = false)
         userWantsPlaying = true
+        pausedByTransientFocusLoss = false
         _isPlaying.value = false
         stopVisualizer()
-        requestPlaybackFocus()
+        acquireWakeLock()
         updateSessionMetadata(track)
         updateSessionState()
         ensureServiceRunning()
@@ -1135,6 +1243,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             _currentTrack.value = track
             _isPlaying.value = false
             userWantsPlaying = false
+            releaseWakeLock()
             stopVisualizer()
             publishPosition(position = 0L, duration = track.durationMs, isPlaying = false)
             updateSessionMetadata(track)
@@ -1145,7 +1254,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
 
         stopEngine(keepSession = true)
         _currentTrack.value = track
-        autoCrossfadeTriggerTrackId = null
+        autoCrossfadeTriggerTrackKey = null
         userWantsPlaying = true
         publishPosition(position = 0L, duration = track.durationMs, isPlaying = false)
         pausedByTransientFocusLoss = false
@@ -1161,6 +1270,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             if (focusGranted) {
                 synth.start()
                 _isPlaying.value = true
+                acquireWakeLock()
                 startProgressTracker(isSynth = true)
                 startVisualizerLoop()
             }
@@ -1171,7 +1281,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
                 player.clearMediaItems()
                 val mediaItem = MediaItem.Builder()
                     .setUri(Uri.parse(track.uri))
-                    .setMediaId(track.id.toString())
+                    .setMediaId(trackKey(track))
                     .build()
                 player.setMediaItem(mediaItem)
 
@@ -1190,6 +1300,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
                 Log.e(tag, "Failed to start ExoPlayer", e)
                 _isPlaying.value = false
                 userWantsPlaying = false
+                releaseWakeLock()
                 stopVisualizer()
             }
         }
@@ -1219,7 +1330,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
         if (_repeatMode.value == RepeatMode.ONE) return
 
         val nextTrack: AudioTrackEntity? = if (_isShuffleEnabled.value) {
-            val nextIdx = if (shuffleIndex >= 0) shuffleIndex + 1 else shuffledQueue.indexOfFirst { it.id == current.id } + 1
+            val nextIdx = if (shuffleIndex >= 0) shuffleIndex + 1 else shuffledQueue.indexOfFirst { it.isSameTrack(current) } + 1
             if (nextIdx < shuffledQueue.size) {
                 shuffledQueue[nextIdx]
             } else if (_repeatMode.value == RepeatMode.ALL && originalQueue.isNotEmpty()) {
@@ -1228,7 +1339,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
                 null
             }
         } else {
-            val cur = originalQueue.indexOfFirst { it.id == current.id }
+            val cur = originalQueue.indexOfFirst { it.isSameTrack(current) }
             if (cur != -1 && cur + 1 < originalQueue.size) {
                 originalQueue[cur + 1]
             } else if (_repeatMode.value == RepeatMode.ALL && originalQueue.isNotEmpty()) {
@@ -1238,11 +1349,13 @@ class PlayerEngine private constructor(private val appContext: Context) {
             }
         }
 
-        if (nextTrack != null && nextTrack.uri.isNotBlank() && nextTrack.uri != AudioRepository.SYNTH_URI) {
+        // Only preload local/direct-stream tracks into ExoPlayer; YouTube & unavailable tracks
+        // are handled via STATE_ENDED -> onTrackCompleted -> nextTrack(fromUser = false).
+        if (nextTrack != null && nextTrack.canPlayWithExoPlayer() && !nextTrack.isUnavailable()) {
             player.addMediaItem(
                 MediaItem.Builder()
                     .setUri(Uri.parse(nextTrack.uri))
-                    .setMediaId(nextTrack.id.toString())
+                    .setMediaId(trackKey(nextTrack))
                     .build()
             )
         }
@@ -1277,13 +1390,20 @@ class PlayerEngine private constructor(private val appContext: Context) {
 
             stopEngine(keepSession = true)
             _currentTrack.value = track
-            autoCrossfadeTriggerTrackId = null
+            autoCrossfadeTriggerTrackKey = null
             val clampedPos = positionMs.coerceAtLeast(0L)
             pausedByTransientFocusLoss = false
             mediaSession?.isActive = true
 
             userWantsPlaying = resumePlayback
-            val focusGranted = if (resumePlayback) requestPlaybackFocus() else false
+            val focusGranted = when {
+                !resumePlayback -> false
+                track.isYouTubeTrack() -> {
+                    abandonPlaybackFocus()
+                    true
+                }
+                else -> requestPlaybackFocus()
+            }
             val shouldPlay = resumePlayback && focusGranted
             _isPlaying.value = shouldPlay
             publishPosition(position = clampedPos, duration = track.durationMs.coerceAtLeast(0L), isPlaying = shouldPlay)
@@ -1298,12 +1418,17 @@ class PlayerEngine private constructor(private val appContext: Context) {
                 } else {
                     synth.pause()
                 }
+            } else if (track.isYouTubeTrack()) {
+                if (shouldPlay) {
+                    val videoId = track.youtubeVideoId() ?: track.category.removePrefix("yt:").ifBlank { track.id.toString() }
+                    YouTubeBridge.loadVideo(videoId)
+                }
             } else {
                 try {
                     val player = ensureExoPlayer()
                     val mediaItem = MediaItem.Builder()
                         .setUri(Uri.parse(track.uri))
-                        .setMediaId(track.id.toString())
+                        .setMediaId(trackKey(track))
                         .build()
                     player.setMediaItem(mediaItem)
                     player.repeatMode = if (repeatMode == RepeatMode.ONE) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
@@ -1387,6 +1512,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             } else {
                 exoPlayer?.pause()
             }
+            releaseWakeLock()
             progressJob?.cancel()
             stopVisualizer()
             exoPlayer?.let { player ->
@@ -1396,42 +1522,54 @@ class PlayerEngine private constructor(private val appContext: Context) {
         } else {
             userWantsPlaying = true
             pausedByTransientFocusLoss = false
-            val focusGranted = requestPlaybackFocus()
-            if (!focusGranted) {
-                Log.w(tag, "Audio focus not granted")
-                return
-            }
-            if (track.uri == AudioRepository.SYNTH_URI) {
-                synth.start()
-                applySynthControls()
-                _isPlaying.value = true
-                startProgressTracker(isSynth = true)
-                startVisualizerLoop()
-            } else if (track.isYouTubeTrack()) {
+            if (track.isYouTubeTrack()) {
+                abandonPlaybackFocus()
                 _isPlaying.value = true
                 publishPosition(isPlaying = true)
+                acquireWakeLock()
                 YouTubeBridge.play()
+                ensureServiceRunning()
             } else {
-                val player = ensureExoPlayer()
-                if (player.playbackState == Player.STATE_IDLE) {
-                    if (player.mediaItemCount == 0) {
-                        val mediaItem = MediaItem.Builder()
-                            .setUri(Uri.parse(track.uri))
-                            .setMediaId(track.id.toString())
-                            .build()
-                        player.setMediaItem(mediaItem)
+                val focusGranted = requestPlaybackFocus()
+                if (track.uri == AudioRepository.SYNTH_URI) {
+                    if (!focusGranted) {
+                        Log.w(tag, "Audio focus delayed/denied for synth")
+                        return
                     }
-                    player.prepare()
-                } else if (player.playbackState == Player.STATE_ENDED) {
-                    player.seekTo(0)
-                    player.prepare()
+                    synth.start()
+                    applySynthControls()
+                    _isPlaying.value = true
+                    acquireWakeLock()
+                    startProgressTracker(isSynth = true)
+                    startVisualizerLoop()
+                } else {
+                    val player = ensureExoPlayer()
+                    if (player.playbackState == Player.STATE_IDLE) {
+                        if (player.mediaItemCount == 0) {
+                            val mediaItem = MediaItem.Builder()
+                                .setUri(Uri.parse(track.uri))
+                                .setMediaId(trackKey(track))
+                                .build()
+                            player.setMediaItem(mediaItem)
+                        }
+                        player.prepare()
+                    } else if (player.playbackState == Player.STATE_ENDED) {
+                        player.seekTo(0)
+                        player.prepare()
+                    }
+                    applyPlaybackSpeedToEngines()
+                    applyVolumeToEngines()
+                    if (focusGranted) {
+                        player.playWhenReady = true
+                        player.play()
+                        acquireWakeLock()
+                    } else {
+                        player.playWhenReady = false
+                        Log.w(tag, "Audio focus delayed/denied; prepared player awaiting AUDIOFOCUS_GAIN")
+                    }
                 }
-                player.playWhenReady = true
-                player.play()
-                applyPlaybackSpeedToEngines()
-                applyVolumeToEngines()
+                ensureServiceRunning()
             }
-            ensureServiceRunning()
         }
         updateSessionState()
         notifySessionChanged()
@@ -1508,10 +1646,14 @@ class PlayerEngine private constructor(private val appContext: Context) {
 
     private fun stopPlaybackAtQueueEnd() {
         userWantsPlaying = false
+        pausedByTransientFocusLoss = false
         _isPlaying.value = false
+        releaseWakeLock()
         if (_currentTrack.value?.uri == AudioRepository.SYNTH_URI) {
             synth.pause()
             synth.seekToMs(0)
+        } else if (_currentTrack.value?.isYouTubeTrack() == true) {
+            YouTubeBridge.pause()
         } else {
             exoPlayer?.pause()
             exoPlayer?.seekTo(0)
@@ -1528,7 +1670,8 @@ class PlayerEngine private constructor(private val appContext: Context) {
         if (fadeSec <= 0f) return false
         if (currentTrack.uri == AudioRepository.SYNTH_URI || nextTrack.uri == AudioRepository.SYNTH_URI) return false
         if (currentTrack.isYouTubeTrack() || nextTrack.isYouTubeTrack()) return false
-        if (currentTrack.id == nextTrack.id) return false
+        if (!nextTrack.canPlayWithExoPlayer() || nextTrack.isUnavailable()) return false
+        if (currentTrack.isSameTrack(nextTrack)) return false
 
         val primary = exoPlayer ?: return false
         if (!requestPlaybackFocus()) return false
@@ -1537,7 +1680,12 @@ class PlayerEngine private constructor(private val appContext: Context) {
             val incoming = ensureCrossfadePlayer()
             incoming.stop()
             incoming.clearMediaItems()
-            incoming.setMediaItem(MediaItem.fromUri(Uri.parse(nextTrack.uri)))
+            incoming.setMediaItem(
+                MediaItem.Builder()
+                    .setUri(Uri.parse(nextTrack.uri))
+                    .setMediaId(trackKey(nextTrack))
+                    .build()
+            )
             incoming.repeatMode = Player.REPEAT_MODE_OFF
             incoming.volume = 0f
             incoming.prepare()
@@ -1549,6 +1697,8 @@ class PlayerEngine private constructor(private val appContext: Context) {
             _isPlaying.value = true
             userWantsPlaying = true
             pausedByTransientFocusLoss = false
+            autoCrossfadeTriggerTrackKey = null
+            acquireWakeLock()
             updateSessionMetadata(nextTrack)
             updateSessionState()
             ensureServiceRunning()
@@ -1998,7 +2148,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             shuffledQueue = mutable
             _activeQueue.value = shuffledQueue
             _currentTrack.value?.let { current ->
-                shuffleIndex = shuffledQueue.indexOfFirst { it.id == current.id }
+                shuffleIndex = shuffledQueue.indexOfFirst { it.isSameTrack(current) }
             }
         } else {
             originalQueue = mutable
@@ -2214,6 +2364,7 @@ class PlayerEngine private constructor(private val appContext: Context) {
             }
         }
         if (!keepSession) {
+            releaseWakeLock()
             _currentTrack.value = null
             _isPlaying.value = false
             updateSessionState()
@@ -2245,18 +2396,19 @@ class PlayerEngine private constructor(private val appContext: Context) {
 
                     val track = _currentTrack.value
                     val fadeMs = (_crossfadeSec.value * 1000f).toLong().coerceAtLeast(250L)
+                    val currentKey = track?.let { trackKey(it) }
                     if (
                         track != null &&
                         track.uri != AudioRepository.SYNTH_URI &&
                         _crossfadeSec.value > 0f &&
                         _repeatMode.value != RepeatMode.ONE &&
-                        autoCrossfadeTriggerTrackId != track.id &&
+                        autoCrossfadeTriggerTrackKey != currentKey &&
                         player.isPlaying &&
                         validDur > 0
                     ) {
                         val remainingMs = validDur - pos
                         if (remainingMs in 1L..fadeMs) {
-                            autoCrossfadeTriggerTrackId = track.id
+                            autoCrossfadeTriggerTrackKey = currentKey
                             nextTrack(fromUser = false)
                             continue
                         }
@@ -2514,12 +2666,14 @@ class PlayerEngine private constructor(private val appContext: Context) {
             )
         }
         hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        focusRequested = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ||
+            result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
         // Keep user intent when focus is delayed — AUDIOFOCUS_GAIN will resume
         return hasAudioFocus
     }
 
     private fun abandonPlaybackFocus() {
-        if (!hasAudioFocus) return
+        if (!hasAudioFocus && !focusRequested) return
         val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
@@ -2528,20 +2682,23 @@ class PlayerEngine private constructor(private val appContext: Context) {
             am.abandonAudioFocus(audioFocusChangeListener)
         }
         hasAudioFocus = false
+        focusRequested = false
     }
 
     private fun ensureServiceRunning() {
         if (_currentTrack.value == null && !_isPlaying.value) return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastEnsureServiceAt < 3_000L) return
+        // Only throttle when the foreground service is already active; if it hasn't started
+        // in foreground yet (e.g. first play transition), allow promotion immediately.
+        if (PlaybackService.isForegroundRunning && now - lastEnsureServiceAt < 3_000L) return
         lastEnsureServiceAt = now
         try {
             val intent = Intent(appContext, PlaybackService::class.java).apply {
                 action = PlaybackService.ACTION_ENSURE_FOREGROUND
             }
-            appContext.startService(intent)
+            ContextCompat.startForegroundService(appContext, intent)
         } catch (e: Exception) {
-            Log.w(tag, "Could not start PlaybackService via startService", e)
+            Log.w(tag, "Could not start PlaybackService via startForegroundService", e)
             try {
                 PlaybackService.updateNotification(appContext)
             } catch (inner: Exception) {

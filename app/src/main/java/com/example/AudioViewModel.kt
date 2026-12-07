@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class AudioViewModel(
@@ -60,6 +62,7 @@ class AudioViewModel(
     @Volatile private var pendingRescan = false
     @Volatile private var libraryWatching = false
     @Volatile private var sessionRestored = false
+    private val restoreMutex = Mutex()
     private var positionPersistJob: Job? = null
     private var scrobbleJob: Job? = null
 
@@ -330,23 +333,28 @@ class AudioViewModel(
         }
     }
 
-    private suspend fun restorePlaybackSession(library: List<AudioTrackEntity>) {
-        if (sessionRestored) return
+    private suspend fun restorePlaybackSession(library: List<AudioTrackEntity>): Unit = restoreMutex.withLock {
+        if (sessionRestored) return@withLock
         // Process still has an active engine session (e.g. FGS survived) — keep it
         if (engine.currentTrack.value != null) {
             sessionRestored = true
-            return
+            return@withLock
         }
         val saved = try {
             sessionStore.loadSession()
         } catch (e: Exception) {
             Log.w(tag, "Failed to load playback session", e)
             sessionRestored = true
-            return
+            return@withLock
         }
         if (saved == null) {
             sessionRestored = true
-            return
+            return@withLock
+        }
+        // Re-check after suspend in case user started playback while loading DataStore
+        if (sessionRestored || engine.currentTrack.value != null) {
+            sessionRestored = true
+            return@withLock
         }
 
         val byUri = library.associateBy { it.uri }
@@ -357,7 +365,7 @@ class AudioViewModel(
             Log.i(tag, "Saved track no longer in library; clearing session")
             sessionStore.clearSession()
             sessionRestored = true
-            return
+            return@withLock
         }
         // Prefer freshest library entity (artwork + tags) when available
         track = byUri[track.uri] ?: track
@@ -382,9 +390,15 @@ class AudioViewModel(
         if (!allowed(track)) {
             sessionStore.clearSession()
             sessionRestored = true
-            return
+            return@withLock
         }
         if (queue.isEmpty()) queue = listOf(track)
+
+        // Re-check before applying restore so we never hijack user-initiated playback
+        if (sessionRestored || engine.currentTrack.value != null) {
+            sessionRestored = true
+            return@withLock
+        }
 
         try {
             // After pause + exit, wasPlaying is false — restore paused at saved position.
@@ -410,6 +424,7 @@ class AudioViewModel(
     }
 
     fun playTrack(track: AudioTrackEntity, customQueue: List<AudioTrackEntity>? = null) {
+        sessionRestored = true
         engine.playTrack(track, customQueue)
     }
 

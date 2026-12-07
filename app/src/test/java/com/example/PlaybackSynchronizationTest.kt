@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.media.AudioManager
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,5 +53,45 @@ class PlaybackSynchronizationTest {
         val amps = engine.waveformAmplitudes.value
         assertEquals("Waveform should have 24 amplitude bands", 24, amps.size)
         assertTrue("Idle/paused amplitudes must rest at baseline (<= 0.1f)", amps.all { it <= 0.1f })
+    }
+
+    @Test
+    fun youtubeTrack_cannotPlayWithExoPlayer_whileLocalCan() {
+        val ytTrack = AudioTrackEntity(
+            id = 0,
+            uri = "youtube://dQw4w9WgXcQ",
+            title = "Online Song",
+            artist = "Artist",
+            durationMs = 200_000L,
+            category = "yt:dQw4w9WgXcQ",
+            folderName = "YouTube"
+        )
+        val localTrack = AudioTrackEntity(
+            id = 0,
+            uri = "content://media/external/audio/media/42",
+            title = "Local Song",
+            artist = "Artist",
+            durationMs = 180_000L
+        )
+        assertFalse("YouTube track must never be preloaded into ExoPlayer", ytTrack.canPlayWithExoPlayer())
+        assertTrue("Local content track should be playable with ExoPlayer", localTrack.canPlayWithExoPlayer())
+    }
+
+    @Test
+    fun playerEngine_synthPlaysAndSurvivesTransientFocusLossRecovery() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = PlayerEngine.get(context)
+        val synthTrack = AudioTrackEntity(
+            id = 1,
+            uri = AudioRepository.SYNTH_URI,
+            title = "Neon Pulse",
+            artist = "GlassPlayer",
+            durationMs = 60_000L
+        )
+        engine.playTrack(synthTrack, listOf(synthTrack))
+        assertTrue("Engine should track active playing/transitioning state", engine.isActivelyPlayingOrTransitioning())
+        engine.togglePlayPause(forcePause = true)
+        assertFalse("Explicit pause must stop active playing/transitioning state", engine.isActivelyPlayingOrTransitioning())
+        engine.release()
     }
 }

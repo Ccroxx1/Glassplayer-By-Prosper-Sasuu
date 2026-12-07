@@ -47,6 +47,8 @@ class PlaybackService : Service() {
             ACTION_NEXT -> engine.nextTrack()
             ACTION_PREV -> engine.previousTrack()
             ACTION_STOP -> {
+                // Satisfy startForegroundService contract if delivered via foreground intent before stopping
+                promoteToForeground(engine)
                 persistEngineSession(paused = true)
                 engine.togglePlayPause(forcePause = true)
                 tearDownForeground()
@@ -103,6 +105,7 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundRunning = false
         observeJob?.cancel()
         observeJob = null
         scope.cancel()
@@ -133,6 +136,7 @@ class PlaybackService : Service() {
     }
 
     private fun tearDownForeground() {
+        isForegroundRunning = false
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (e: Exception) {
@@ -163,7 +167,7 @@ class PlaybackService : Service() {
         val engine = PlayerEngine.getOrNull() ?: return
         if (engine.currentTrack.value == null) return
         try {
-            if (engine.isPlaying.value) {
+            if (engine.isActivelyPlayingOrTransitioning()) {
                 promoteToForeground(engine)
             } else {
                 val nm = getSystemService(NotificationManager::class.java)
@@ -185,6 +189,7 @@ class PlaybackService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        isForegroundRunning = true
     }
 
     private fun createChannel() {
@@ -214,6 +219,10 @@ class PlaybackService : Service() {
         const val ACTION_PREV = "com.example.action.PREV"
         const val ACTION_STOP = "com.example.action.STOP"
         const val ACTION_ENSURE_FOREGROUND = "com.example.action.ENSURE_FOREGROUND"
+
+        @Volatile
+        var isForegroundRunning: Boolean = false
+            private set
 
         fun updateNotification(context: Context) {
             val engine = PlayerEngine.getOrNull() ?: return
@@ -270,7 +279,7 @@ class PlaybackService : Service() {
                 .setSubText(track?.album)
                 .setContentIntent(contentIntent)
                 .setDeleteIntent(pendingService(context, ACTION_STOP, 5))
-                .setOngoing(isPlaying)
+                .setOngoing(engine.isActivelyPlayingOrTransitioning())
                 .setOnlyAlertOnce(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -298,12 +307,12 @@ class PlaybackService : Service() {
 
         private fun pendingService(context: Context, action: String, requestCode: Int): PendingIntent {
             val intent = Intent(context, PlaybackService::class.java).setAction(action)
-            return PendingIntent.getService(
-                context,
-                requestCode,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && action != ACTION_STOP) {
+                PendingIntent.getForegroundService(context, requestCode, intent, flags)
+            } else {
+                PendingIntent.getService(context, requestCode, intent, flags)
+            }
         }
     }
 }
