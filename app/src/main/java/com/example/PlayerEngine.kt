@@ -2533,21 +2533,20 @@ class PlayerEngine private constructor(private val appContext: Context) {
     private fun ensureServiceRunning() {
         if (_currentTrack.value == null && !_isPlaying.value) return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastEnsureServiceAt < 1_500L) return
+        if (now - lastEnsureServiceAt < 3_000L) return
         lastEnsureServiceAt = now
         try {
             val intent = Intent(appContext, PlaybackService::class.java).apply {
                 action = PlaybackService.ACTION_ENSURE_FOREGROUND
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                appContext.startForegroundService(intent)
-            } else {
-                appContext.startService(intent)
-            }
+            appContext.startService(intent)
         } catch (e: Exception) {
-            // Background start can fail on Android 12+ if in background; log warning and fallback to notification update
-            Log.w(tag, "Could not start PlaybackService", e)
-            maybeUpdateNotification(force = true)
+            Log.w(tag, "Could not start PlaybackService via startService", e)
+            try {
+                PlaybackService.updateNotification(appContext)
+            } catch (inner: Exception) {
+                Log.w(tag, "PlaybackService notification update fallback failed", inner)
+            }
         }
     }
 
